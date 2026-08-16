@@ -1,0 +1,1244 @@
+import os
+import time
+import base64
+import sqlite3
+from collections import defaultdict
+
+import httpx
+from dotenv import load_dotenv
+
+from telegram import (
+    Update,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+)
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+)
+
+# =========================
+# SETTINGS
+# =========================
+
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN تنظیم نشده")
+
+DB = "bot.db"
+
+# =========================
+# DATABASE
+# =========================
+
+def db():
+    return sqlite3.connect(DB)
+
+
+def init_db():
+    con = db()
+
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            first_name TEXT,
+            username TEXT,
+            image_count INTEGER DEFAULT 0,
+            vip INTEGER DEFAULT 0,
+            created_at INTEGER
+        )
+    """)
+
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS messages (
+            user_id INTEGER PRIMARY KEY,
+            history TEXT
+        )
+    """)
+
+    con.commit()
+    con.close()
+
+
+def register_user(user):
+    con = db()
+
+    con.execute("""
+        INSERT OR IGNORE INTO users
+        (user_id, first_name, username, created_at)
+        VALUES (?, ?, ?, ?)
+    """, (
+        user.id,
+        user.first_name or "",
+        user.username or "",
+        int(time.time())
+    ))
+
+    con.commit()
+    con.close()
+
+
+def get_user(user_id):
+    con = db()
+
+    row = con.execute("""
+        SELECT image_count, vip
+        FROM users
+        WHERE user_id=?
+    """, (user_id,)).fetchone()
+
+    con.close()
+
+    return row or (0, 0)
+
+
+def increase_image_count(user_id):
+    con = db()
+
+    con.execute("""
+        UPDATE users
+        SET image_count=image_count+1
+        WHERE user_id=?
+    """, (user_id,))
+
+    con.commit()
+    con.close()
+
+
+def set_vip(user_id, value):
+    con = db()
+
+    con.execute("""
+        UPDATE users
+        SET vip=?
+        WHERE user_id=?
+    """, (value, user_id))
+
+    con.commit()
+    con.close()
+
+
+# =========================
+# MEMORY
+# =========================
+
+memory = defaultdict(list)
+
+modes = {}
+
+last_message = defaultdict(float)
+
+
+# =========================
+# KEYBOARD
+# =========================
+
+def main_menu():
+
+    keyboard = [
+        [
+            KeyboardButton("🩷 چت با کله صورتی"),
+            KeyboardButton("🎨 ساخت عکس"),
+        ],
+        [
+            KeyboardButton("🖼️ تحلیل عکس"),
+            KeyboardButton("🧠 حافظه مکالمه"),
+        ],
+        [
+            KeyboardButton("🧹 پاک کردن حافظه"),
+            KeyboardButton("🎵 جستجوی آهنگ"),
+        ],
+        [
+            KeyboardButton("✍️ فونت ساز"),
+            KeyboardButton("📚 تقلب حلاله"),
+        ],
+        [
+            KeyboardButton("🩺 کمک درمانی"),
+            KeyboardButton("👤 پنل کاربری"),
+        ],
+        [
+            KeyboardButton("⭐ VIP"),
+            KeyboardButton("💳 سیستم پرداخت"),
+        ],
+        [
+            KeyboardButton("📊 آمار و وضعیت"),
+        ],
+    ]
+
+    return ReplyKeyboardMarkup(
+        keyboard,
+        resize_keyboard=True
+    )
+
+
+def back_button():
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton("🔙 بازگشت به منو")]],
+        resize_keyboard=True
+    )
+
+
+# =========================
+# GEMINI TEXT
+# =========================
+
+async def gemini_text(prompt, history=None):
+    """
+    این تابع اسمش gemini_text باقی مانده تا لازم نباشد
+    قسمت‌های دیگر کد را تغییر بدهیم؛ ولی در واقع از Groq استفاده می‌کند.
+    """
+
+    groq_key = os.getenv("GROQ_API_KEY")
+
+    if not groq_key:
+        raise Exception("GROQ_API_KEY در .env پیدا نشد.")
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "تو «کله صورتی» هستی؛ یک دستیار هوش مصنوعی "
+                "صمیمی، بامزه و مفید. "
+                "به فارسی روان جواب بده مگر اینکه کاربر زبان دیگری بخواهد. "
+                "در سؤال‌های درسی، فنی، عمومی و روزمره کمک کن. "
+                "اطلاعات نادرست را با اطمینان بیان نکن."
+            )
+        }
+    ]
+
+    if history:
+        for item in history[-10:]:
+            role = item.get("role")
+
+            if role == "model":
+                role = "assistant"
+
+            if role not in ("user", "assistant"):
+                continue
+
+            messages.append({
+                "role": role,
+                "content": item.get("text", "")
+            })
+
+    messages.append({
+        "role": "user",
+        "content": prompt
+    })
+
+    url = "https://api.groq.com/openai/v1/chat/completions"
+
+    headers = {
+        "Authorization": f"Bearer {groq_key}",
+        "Content-Type": "application/json"
+    }
+
+    data = {
+        "model": "llama-3.3-70b-versatile",
+        "messages": messages,
+        "temperature": 0.7,
+        "max_tokens": 2048
+    }
+
+    async with httpx.AsyncClient(timeout=90) as client:
+
+        response = await client.post(
+            url,
+            headers=headers,
+            json=data
+        )
+
+    if response.status_code != 200:
+        raise Exception(
+            f"Groq API Error {response.status_code}:\n"
+            + response.text[:1500]
+        )
+
+    result = response.json()
+
+    try:
+        return result["choices"][0]["message"]["content"]
+
+    except Exception:
+        raise Exception(
+            "پاسخ قابل خواندن از Groq دریافت نشد:\n"
+            + str(result)[:1500]
+        )
+    url = (
+        "https://generativelanguage.googleapis.com/"
+        "v1beta/models/gemini-3.6-flash:generateContent"
+    )
+
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+    }
+
+    contents = []
+
+    if history:
+        for item in history[-10:]:
+            contents.append({
+                "role": item["role"],
+                "parts": [
+                    {
+                        "text": item["text"]
+                    }
+                ]
+            })
+
+    contents.append({
+        "role": "user",
+        "parts": [
+            {
+                "text": prompt
+            }
+        ]
+    })
+
+    data = {
+        "contents": contents
+    }
+
+    async with httpx.AsyncClient(timeout=90) as client:
+
+        response = await client.post(
+            url,
+            headers=headers,
+            json=data
+        )
+
+    if response.status_code != 200:
+        raise Exception(response.text[:1500])
+
+    result = response.json()
+
+    try:
+        return (
+            result["candidates"][0]
+            ["content"]["parts"][0]["text"]
+        )
+    except Exception:
+        return "❌ پاسخی از Gemini دریافت نشد."
+
+
+# =========================
+# START
+# =========================
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    register_user(update.effective_user)
+
+    modes[update.effective_user.id] = "menu"
+
+    await update.message.reply_text(
+        "🩷 سلام!\n\n"
+        "به دستیار کله صورتی خوش اومدی 😎\n\n"
+        "از منوی زیر هر قابلیتی رو خواستی انتخاب کن:",
+        reply_markup=main_menu()
+    )
+
+
+# =========================
+# PINK HEAD CHAT
+# =========================
+
+async def pink_chat(update, context):
+
+    user_id = update.effective_user.id
+    text = update.message.text
+
+    prompt = f"""
+تو «کله صورتی» هستی؛ یک دستیار هوش مصنوعی صمیمی، بامزه و مفید.
+به فارسی روان جواب بده مگر اینکه کاربر زبان دیگری بخواهد.
+در سؤال‌های درسی، فنی، عمومی و روزمره کمک کن.
+اطلاعات نادرست را با اطمینان بیان نکن.
+اگر سؤال پزشکی بود، تشخیص قطعی نده و پاسخ را عمومی و ایمن نگه دار.
+
+پیام کاربر:
+{text}
+"""
+
+    history = memory[user_id]
+
+    answer = await gemini_text(
+        prompt,
+        history
+    )
+
+    history.append({
+        "role": "user",
+        "text": text
+    })
+
+    history.append({
+        "role": "model",
+        "text": answer
+    })
+
+    memory[user_id] = history[-12:]
+
+    await update.message.reply_text(answer)
+
+
+# =========================
+# IMAGE GENERATION
+# =========================
+
+async def generate_image(update, context):
+
+    user_id = update.effective_user.id
+
+    image_count, vip = get_user(user_id)
+
+    if not vip and image_count >= 10:
+
+        await update.message.reply_text(
+            "⚠️ سهمیه رایگان ساخت عکس شما تمام شده.\n\n"
+            "🎨 شما ۱۰ تصویر رایگان استفاده کرده‌اید.\n"
+            "⭐ برای ادامه، VIP لازم است.\n\n"
+            "💳 برای پرداخت با سازنده صحبت کنید:\n"
+            "@fuqgirl"
+        )
+
+        return
+
+    prompt = update.message.text
+
+    if prompt == "🎨 ساخت عکس":
+
+        modes[user_id] = "image"
+
+        await update.message.reply_text(
+            "🎨 توضیح بده چه تصویری می‌خوای بسازم.\n\n"
+            "مثال:\n"
+            "یک شهر آینده‌نگر در شب با نورهای نئونی",
+            reply_markup=back_button()
+        )
+
+        return
+
+    if modes.get(user_id) != "image":
+        return
+
+    await update.message.reply_text(
+        "🎨 در حال ساخت تصویر..."
+    )
+
+    url = (
+        "https://generativelanguage.googleapis.com/"
+        "v1beta/models/gemini-3.1-flash-image:generateContent"
+    )
+
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+    }
+
+    data = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "text": prompt
+                    }
+                ]
+            }
+        ],
+        "generationConfig": {
+            "responseModalities": [
+                "IMAGE"
+            ]
+        }
+    }
+
+    try:
+
+        async with httpx.AsyncClient(timeout=180) as client:
+
+            response = await client.post(
+                url,
+                headers=headers,
+                json=data
+            )
+
+        if response.status_code != 200:
+
+            await update.message.reply_text(
+                "❌ ساخت تصویر ناموفق بود.\n\n"
+                + response.text[:1000]
+            )
+
+            return
+
+        result = response.json()
+
+        image_data = None
+
+        for candidate in result.get("candidates", []):
+
+            for part in candidate.get(
+                "content", {}
+            ).get("parts", []):
+
+                inline = part.get("inlineData")
+
+                if inline:
+
+                    image_data = inline.get("data")
+                    break
+
+        if not image_data:
+
+            await update.message.reply_text(
+                "❌ تصویر دریافت نشد."
+            )
+
+            return
+
+        image_bytes = base64.b64decode(
+            image_data
+        )
+
+        increase_image_count(user_id)
+
+        await update.message.reply_photo(
+            photo=image_bytes,
+            caption="🎨 تصویر ساخته شد 🩷"
+        )
+
+    except Exception as e:
+
+        await update.message.reply_text(
+            "❌ خطا در ساخت تصویر:\n"
+            + str(e)[:1000]
+        )
+
+
+# =========================
+# PHOTO ANALYSIS
+# =========================
+
+async def photo_received(update, context):
+
+    user_id = update.effective_user.id
+
+    if modes.get(user_id) != "analyze":
+
+        return
+
+    await update.message.reply_text(
+        "🖼️ در حال بررسی تصویر..."
+    )
+
+    photo = update.message.photo[-1]
+
+    file = await context.bot.get_file(
+        photo.file_id
+    )
+
+    image_bytes = await file.download_as_bytearray()
+
+    encoded = base64.b64encode(
+        bytes(image_bytes)
+    ).decode()
+
+    prompt = (
+        "این تصویر را به صورت عمومی و دقیق توضیح بده. "
+        "اگر چیزی را نمی‌توانی مطمئن تشخیص بدهی، حدس قطعی نزن."
+    )
+
+    url = (
+        "https://generativelanguage.googleapis.com/"
+        "v1beta/models/gemini-3.6-flash:generateContent"
+    )
+
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+    }
+
+    data = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "text": prompt
+                    },
+                    {
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": encoded
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+
+    try:
+
+        async with httpx.AsyncClient(timeout=90) as client:
+
+            response = await client.post(
+                url,
+                headers=headers,
+                json=data
+            )
+
+        if response.status_code != 200:
+
+            await update.message.reply_text(
+                "❌ خطای تحلیل تصویر:\n"
+                + response.text[:1000]
+            )
+
+            return
+
+        result = response.json()
+
+        answer = (
+            result["candidates"][0]
+            ["content"]["parts"][0]["text"]
+        )
+
+        await update.message.reply_text(
+            answer
+        )
+
+    except Exception as e:
+
+        await update.message.reply_text(
+            "❌ خطا:\n" + str(e)[:1000]
+        )
+
+
+# =========================
+# FONT MAKER
+# =========================
+
+def font_styles(text):
+
+    normal = text
+
+    bold = ""
+    italic = ""
+    mono = ""
+
+    bold_map = {
+        **dict(zip(
+            "abcdefghijklmnopqrstuvwxyz",
+            "𝗮𝗯𝗰𝗱𝗲𝗳𝗴𝗵𝗶𝗷𝗸𝗹𝗺𝗻𝗼𝗽𝗾𝗿𝘀𝘁𝘂𝘃𝘄𝘅𝘆𝘇"
+        )),
+        **dict(zip(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "𝗔𝗕𝗖𝗗𝗘𝗙𝗚𝗛𝗜𝗝𝗞𝗟𝗠𝗡𝗢𝗣𝗤𝗥𝗦𝗧𝗨𝗩𝗪𝗫𝗬𝗭"
+        ))
+    }
+
+    italic_map = {
+        **dict(zip(
+            "abcdefghijklmnopqrstuvwxyz",
+            "𝘢𝘣𝘤𝘥𝘦𝘧𝘨𝘩𝘪𝘫𝘬𝘭𝘮𝘯𝘰𝘱𝘲𝘳𝘴𝘵𝘶𝘷𝘸𝘹𝘺𝘻"
+        )),
+        **dict(zip(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "𝘈𝘉𝘊𝘋𝘌𝘍𝘎𝘏𝘐𝘑𝘒𝘓𝘔𝘕𝘖𝘗𝘘𝘙𝘚𝘛𝘜𝘝𝘞𝘟𝘠𝘡"
+        ))
+    }
+
+    mono_map = {
+        **dict(zip(
+            "abcdefghijklmnopqrstuvwxyz",
+            "𝚊𝚋𝚌𝚍𝚎𝚏𝚐𝚑𝚒𝚓𝚔𝚕𝚖𝚗𝚘𝚙𝚚𝚛𝚜𝚝𝚞𝚟𝚠𝚡𝚢𝚣"
+        )),
+        **dict(zip(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "𝙰𝙱𝙲𝙳𝙴𝙵𝙶𝙷𝙸𝙹𝙺𝙻𝙼𝙽𝙾𝙿𝚀𝚁𝚂𝚃𝚄𝚅𝚆𝚇𝚈𝚉"
+        ))
+    }
+
+    for char in text:
+
+        bold += bold_map.get(char, char)
+        italic += italic_map.get(char, char)
+        mono += mono_map.get(char, char)
+
+    return (
+        f"🔹 معمولی:\n{normal}\n\n"
+        f"🔹 بولد:\n{bold}\n\n"
+        f"🔹 ایتالیک:\n{italic}\n\n"
+        f"🔹 مونو:\n{mono}"
+    )
+
+
+# =========================
+# MUSIC SEARCH
+# =========================
+
+async def music_search(update, context):
+
+    query = update.message.text
+
+    if query == "🎵 جستجوی آهنگ":
+
+        modes[update.effective_user.id] = "music"
+
+        await update.message.reply_text(
+            "🎵 اسم آهنگ یا خواننده رو بفرست.",
+            reply_markup=back_button()
+        )
+
+        return
+
+    if modes.get(update.effective_user.id) != "music":
+        return
+
+    url = "https://itunes.apple.com/search"
+
+    params = {
+        "term": query,
+        "media": "music",
+        "entity": "song",
+        "limit": 5
+    }
+
+    try:
+
+        async with httpx.AsyncClient(timeout=30) as client:
+
+            response = await client.get(
+                url,
+                params=params
+            )
+
+        data = response.json()
+
+        results = data.get("results", [])
+
+        if not results:
+
+            await update.message.reply_text(
+                "❌ نتیجه‌ای پیدا نشد."
+            )
+
+            return
+
+        text = "🎵 نتایج جستجو:\n\n"
+
+        for i, item in enumerate(results, 1):
+
+            name = item.get(
+                "trackName",
+                "نامشخص"
+            )
+
+            artist = item.get(
+                "artistName",
+                "نامشخص"
+            )
+
+            link = item.get(
+                "trackViewUrl",
+                ""
+            )
+
+            text += (
+                f"{i}. {name}\n"
+                f"👤 {artist}\n"
+                f"🔗 {link}\n\n"
+            )
+
+        await update.message.reply_text(
+            text
+        )
+
+    except Exception as e:
+
+        await update.message.reply_text(
+            "❌ خطا در جستجوی آهنگ:\n"
+            + str(e)[:500]
+        )
+
+
+# =========================
+# STUDY
+# =========================
+
+async def study_mode(update, context):
+
+    user_id = update.effective_user.id
+    text = update.message.text
+
+    if text == "📚 تقلب حلاله":
+
+        modes[user_id] = "study"
+
+        await update.message.reply_text(
+            "📚 هر سؤال درسی داری بفرست.\n\n"
+            "می‌تونم مرحله‌به‌مرحله توضیح بدم.",
+            reply_markup=back_button()
+        )
+
+        return
+
+    if modes.get(user_id) != "study":
+        return
+
+    answer = await gemini_text(
+        """
+تو یک دستیار آموزشی هستی.
+به سؤال درسی کاربر کمک کن.
+اگر مسئله‌ای دارد، روش حل را مرحله‌به‌مرحله توضیح بده.
+از کمک برای تقلب در آزمون زنده یا دور زدن قوانین امتحان خودداری کن.
+
+سؤال:
+"""
+        + text
+    )
+
+    await update.message.reply_text(answer)
+
+
+# =========================
+# HEALTH
+# =========================
+
+async def health_mode(update, context):
+
+    user_id = update.effective_user.id
+    text = update.message.text
+
+    if text == "🩺 کمک درمانی":
+
+        modes[user_id] = "health"
+
+        await update.message.reply_text(
+            "🩺 سؤال بهداشتی یا پزشکی داری بفرست.\n\n"
+            "اطلاعات عمومی و آموزشی می‌دم؛ "
+            "تشخیص قطعی یا جایگزین پزشک نیستم.",
+            reply_markup=back_button()
+        )
+
+        return
+
+    if modes.get(user_id) != "health":
+        return
+
+    answer = await gemini_text(
+        """
+به عنوان یک دستیار اطلاعات سلامت پاسخ بده.
+پاسخ باید آموزشی، محتاطانه و قابل فهم باشد.
+تشخیص قطعی نده.
+دارو یا دوز شخصی تجویز نکن.
+اگر موضوع جدی، فوری یا نگران‌کننده است، توصیه کن
+کاربر با پزشک، والد/سرپرست یا یک بزرگسال مورد اعتماد صحبت کند.
+
+سؤال:
+"""
+        + text
+    )
+
+    await update.message.reply_text(answer)
+
+
+# =========================
+# USER PANEL
+# =========================
+
+async def user_panel(update, context):
+
+    user_id = update.effective_user.id
+
+    image_count, vip = get_user(user_id)
+
+    status = "⭐ VIP" if vip else "🆓 رایگان"
+
+    await update.message.reply_text(
+        "👤 پنل کاربری\n\n"
+        f"🆔 آیدی: `{user_id}`\n"
+        f"📸 تصاویر استفاده‌شده: {image_count}/10\n"
+        f"⭐ وضعیت: {status}",
+        parse_mode="Markdown"
+    )
+
+
+# =========================
+# VIP
+# =========================
+
+async def vip(update, context):
+
+    await update.message.reply_text(
+        "⭐ VIP\n\n"
+        "با VIP می‌تونی بعد از تمام شدن سهمیه رایگان "
+        "ساخت تصویر، دوباره از قابلیت تصویر استفاده کنی.\n\n"
+        "💳 برای خرید و هماهنگی پرداخت:\n"
+        "@fuqgirl"
+    )
+
+
+async def payment(update, context):
+
+    await update.message.reply_text(
+        "💳 سیستم پرداخت\n\n"
+        "برای پرداخت و فعال‌سازی VIP با سازنده صحبت کنید:\n\n"
+        "👤 @fuqgirl"
+    )
+
+
+# =========================
+# STATS
+# =========================
+
+async def stats(update, context):
+
+    user_id = update.effective_user.id
+
+    con = db()
+
+    row = con.execute(
+        "SELECT COUNT(*) FROM users"
+    ).fetchone()
+
+    total = row[0]
+
+    image_count, vip = get_user(user_id)
+
+    con.close()
+
+    await update.message.reply_text(
+        "📊 وضعیت شما\n\n"
+        f"👥 کاربران ثبت‌شده ربات: {total}\n"
+        f"🎨 تصاویر شما: {image_count}/10\n"
+        f"⭐ VIP: {'فعال' if vip else 'غیرفعال'}"
+    )
+
+
+# =========================
+# ADMIN
+# =========================
+
+async def admin(update, context):
+
+    if update.effective_user.id != ADMIN_ID:
+
+        await update.message.reply_text(
+            "⛔ دسترسی ندارید."
+        )
+
+        return
+
+    con = db()
+
+    total = con.execute(
+        "SELECT COUNT(*) FROM users"
+    ).fetchone()[0]
+
+    vip_count = con.execute(
+        "SELECT COUNT(*) FROM users WHERE vip=1"
+    ).fetchone()[0]
+
+    images = con.execute(
+        "SELECT COALESCE(SUM(image_count),0) FROM users"
+    ).fetchone()[0]
+
+    con.close()
+
+    await update.message.reply_text(
+        "👑 پنل ادمین\n\n"
+        f"👥 کاربران: {total}\n"
+        f"⭐ کاربران VIP: {vip_count}\n"
+        f"🎨 تصاویر ساخته‌شده: {images}\n\n"
+        "برای VIP کردن کاربر:\n"
+        "/vipadd USER_ID\n\n"
+        "برای حذف VIP:\n"
+        "/vipremove USER_ID"
+    )
+
+
+async def vip_add(update, context):
+
+    if update.effective_user.id != ADMIN_ID:
+        return
+
+    if not context.args:
+        await update.message.reply_text(
+            "مثال:\n/vipadd 123456789"
+        )
+        return
+
+    user_id = int(context.args[0])
+
+    set_vip(user_id, 1)
+
+    await update.message.reply_text(
+        "✅ VIP فعال شد."
+    )
+
+
+async def vip_remove(update, context):
+
+    if update.effective_user.id != ADMIN_ID:
+        return
+
+    if not context.args:
+        await update.message.reply_text(
+            "مثال:\n/vipremove 123456789"
+        )
+        return
+
+    user_id = int(context.args[0])
+
+    set_vip(user_id, 0)
+
+    await update.message.reply_text(
+        "✅ VIP حذف شد."
+    )
+
+
+# =========================
+# MAIN MESSAGE HANDLER
+# =========================
+
+async def message_handler(update, context):
+
+    user = update.effective_user
+    register_user(user)
+
+    user_id = user.id
+    text = update.message.text
+
+    # ضد اسپم ساده
+    now = time.time()
+
+    if now - last_message[user_id] < 0.7:
+
+        return
+
+    last_message[user_id] = now
+
+    # برگشت
+    if text == "🔙 بازگشت به منو":
+
+        modes[user_id] = "menu"
+
+        await update.message.reply_text(
+            "🏠 منوی اصلی:",
+            reply_markup=main_menu()
+        )
+
+        return
+
+    # ساخت عکس
+    if text == "🎨 ساخت عکس" or modes.get(user_id) == "image":
+
+        await generate_image(
+            update,
+            context
+        )
+
+        return
+
+    # تحلیل عکس
+    if text == "🖼️ تحلیل عکس":
+
+        modes[user_id] = "analyze"
+
+        await update.message.reply_text(
+            "🖼️ حالا عکست رو بفرست.",
+            reply_markup=back_button()
+        )
+
+        return
+
+    # فونت
+    if text == "✍️ فونت ساز":
+
+        modes[user_id] = "font"
+
+        await update.message.reply_text(
+            "✍️ متنت رو بفرست تا تبدیلش کنم.",
+            reply_markup=back_button()
+        )
+
+        return
+
+    if modes.get(user_id) == "font":
+
+        await update.message.reply_text(
+            font_styles(text)
+        )
+
+        return
+
+    # music
+    if text == "🎵 جستجوی آهنگ" or modes.get(user_id) == "music":
+
+        await music_search(
+            update,
+            context
+        )
+
+        return
+
+    # study
+    if text == "📚 تقلب حلاله" or modes.get(user_id) == "study":
+
+        await study_mode(
+            update,
+            context
+        )
+
+        return
+
+    # health
+    if text == "🩺 کمک درمانی" or modes.get(user_id) == "health":
+
+        await health_mode(
+            update,
+            context
+        )
+
+        return
+
+    # pink chat
+    if text == "🩷 چت با کله صورتی":
+
+        modes[user_id] = "pink"
+
+        await update.message.reply_text(
+            "🩷 کله صورتی آماده‌ست 😎\n\n"
+            "هرچی می‌خوای بپرس.",
+            reply_markup=back_button()
+        )
+
+        return
+
+    if modes.get(user_id) == "pink":
+
+        await pink_chat(
+            update,
+            context
+        )
+
+        return
+
+    # panels
+    if text == "👤 پنل کاربری":
+
+        await user_panel(
+            update,
+            context
+        )
+
+        return
+
+    if text == "⭐ VIP":
+
+        await vip(
+            update,
+            context
+        )
+
+        return
+
+    if text == "💳 سیستم پرداخت":
+
+        await payment(
+            update,
+            context
+        )
+
+        return
+
+    if text == "📊 آمار و وضعیت":
+
+        await stats(
+            update,
+            context
+        )
+
+        return
+
+    await update.message.reply_text(
+        "🏠 یکی از گزینه‌های منو رو انتخاب کن.",
+        reply_markup=main_menu()
+    )
+
+
+# =========================
+# PHOTO HANDLER
+# =========================
+
+async def photo_handler(update, context):
+
+    register_user(update.effective_user)
+
+    await photo_received(
+        update,
+        context
+    )
+
+
+# =========================
+# RUN
+# =========================
+
+def main():
+
+    init_db()
+
+    app = (
+        Application
+        .builder()
+        .token(BOT_TOKEN)
+        .build()
+    )
+
+    app.add_handler(
+        CommandHandler("start", start)
+    )
+
+    app.add_handler(
+        CommandHandler("admin", admin)
+    )
+
+    app.add_handler(
+        CommandHandler("vipadd", vip_add)
+    )
+
+    app.add_handler(
+        CommandHandler("vipremove", vip_remove)
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.PHOTO,
+            photo_handler
+        )
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            message_handler
+        )
+    )
+
+    print("🩷 Pink Head AI Bot is running...")
+
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
